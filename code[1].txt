@@ -1,0 +1,352 @@
+from pathlib import Path
+
+import os
+import time
+import math
+import json
+import random
+from pathlib import Path
+
+import numpy as np
+import cv2
+import joblib
+from skimage.util import img_as_ubyte
+from skimage.filters import median
+from skimage.morphology import disk
+from skimage.feature import graycomatrix, graycoprops
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from sklearn.svm import SVC
+from sklearn.naive_bayes import GaussianNB
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+from scipy import stats as spstats
+
+
+try:
+    from imblearn.over_sampling import SMOTE
+    HAS_SMOTE = True
+except Exception:
+    HAS_SMOTE = False
+
+DATASET_A_PATH = "Dataset 1 path"       
+DATASET_B_PATH = "Datset 2 path"
+OUTPUT_DIR     = "Output folder path" 
+
+IMAGE_SIZE = (128, 128)
+GLCM_DISTANCES = [1, 2, 3]
+GLCM_ANGLES = [0, np.pi/4, np.pi/2, 3*np.pi/4]
+TRAIN_SPLIT = 0.8   
+RANDOM_STATE = 42
+AUGMENT = True
+USE_SMOTE = True    
+
+POPULATION = 25
+ITERATIONS = 50
+
+PARAM_BOUNDS = {
+    "rf_n_estimators": (50, 500),
+    "rf_max_depth": (5, 150),
+    "svm_C": (0.01, 500.0),
+    "svm_gamma": (1e-6, 5.0),
+    "nb_var_smoothing": (1e-12, 1e-5)
+}
+
+random.seed(RANDOM_STATE)
+np.random.seed(RANDOM_STATE)
+
+def list_subfolders(folder):
+    return sorted([d for d in os.listdir(folder) if os.path.isdir(os.path.join(folder, d))])
+
+def load_dataset_with_subfolders(folder, image_size=IMAGE_SIZE, augment=AUGMENT):
+    classes = list_subfolders(folder)
+    label_map = {cls: idx for idx, cls in enumerate(classes)}
+    X, y = [], []
+    for cls in classes:
+        cls_path = os.path.join(folder, cls)
+        for fname in sorted(os.listdir(cls_path)):
+            fpath = os.path.join(cls_path, fname)
+            if not os.path.isfile(fpath):
+                continue
+            try:
+                img = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
+                if img is None:
+                    continue
+                img = cv2.resize(img, image_size, interpolation=cv2.INTER_AREA)
+                img = median(img, disk(1))
+                img = img_as_ubyte(img)
+                X.append(img); y.append(label_map[cls])
+                if augment:
+                    X.append(np.fliplr(img).copy()); y.append(label_map[cls])
+                    M = cv2.getRotationMatrix2D((image_size[0]//2, image_size[1]//2), 5, 1.0)
+                    X.append(cv2.warpAffine(img, M, image_size)); y.append(label_map[cls])
+            except Exception as e:
+                print(f"Warning: failed to load {fpath}: {e}")
+    X = np.array(X, dtype=np.uint8)
+    y = np.array(y, dtype=np.int32)
+    return X, y, label_map
+
+def compute_glcm_stats(img, distances=GLCM_DISTANCES, angles=GLCM_ANGLES):
+    if img.dtype != np.uint8:
+        img = img_as_ubyte(img)
+    levels = 8
+    img_q = (img / (256 // levels)).astype(np.uint8)
+    glcm = graycomatrix(img_q, distances=distances, angles=angles, symmetric=True, normed=True)
+    contrast = graycoprops(glcm, 'contrast').mean()
+    homogeneity = graycoprops(glcm, 'homogeneity').mean()
+    correlation = graycoprops(glcm, 'correlation').mean()
+    hist, _ = np.histogram(img, bins=levels, range=(0,256), density=True)
+    hist = hist + 1e-12
+    entropy = -np.sum(hist * np.log2(hist))
+    mean_val = float(np.mean(img))
+    std_val = float(np.std(img))
+    skew_val = float(spstats.skew(img.ravel()))
+    kurt_val = float(spstats.kurtosis(img.ravel()))
+    return [contrast, homogeneity, entropy, correlation, mean_val, std_val, skew_val, kurt_val]
+
+def extract_features(X):
+    feats = []
+    for img in X:
+        feats.append(compute_glcm_stats(img))
+    return np.array(feats, dtype=np.float32)
+
+def evaluate_solution(params, X_train, y_train, X_val, y_val):
+    scaler = StandardScaler()
+    X_tr = scaler.fit_transform(X_train)
+    X_v = scaler.transform(X_val)
+    rf = RandomForestClassifier(n_estimators=int(round(params['rf_n_estimators'])),
+                                max_depth=int(round(params['rf_max_depth'])) if params['rf_max_depth']>0 else None,
+                                random_state=RANDOM_STATE)
+    svm = SVC(C=float(params['svm_C']), gamma=float(params['svm_gamma']), probability=True, random_state=RANDOM_STATE)
+    nb = GaussianNB(var_smoothing=float(params['nb_var_smoothing']))
+    rf.fit(X_tr, y_train)
+    svm.fit(X_tr, y_train)
+    nb.fit(X_tr, y_train)
+    prob_rf = rf.predict_proba(X_v)
+    prob_svm = svm.predict_proba(X_v)
+    prob_nb = nb.predict_proba(X_v)
+    avg_prob = (prob_rf + prob_svm + prob_nb) / 3.0
+    y_pred = np.argmax(avg_prob, axis=1)
+    acc = accuracy_score(y_val, y_pred)
+    fit = 1.0 - acc
+    return fit, acc
+
+def random_solution(bounds):
+    sol = {}
+    for k, (lo, hi) in bounds.items():
+        if 'nb_var_smoothing' in k:
+            val = 10 ** np.random.uniform(math.log10(lo), math.log10(hi))
+        else:
+            val = np.random.uniform(lo, hi)
+        sol[k] = float(val)
+    return sol
+
+def sol_to_vector(sol, keys):
+    return np.array([sol[k] for k in keys], dtype=np.float64)
+
+def vector_to_sol(vec, keys, bounds):
+    sol = {}
+    for i,k in enumerate(keys):
+        lo,hi = bounds[k]
+        v = float(vec[i])
+        v = max(min(v, hi), lo)
+        sol[k] = v
+    return sol
+
+def mb2sso_optimize(X_train, y_train, config):
+    bounds = config['bounds']
+    N = config['population']
+    T = config['iterations']
+    keys = list(bounds.keys())
+    D = len(keys)
+
+    pop = np.zeros((N, D))
+    for i in range(N):
+        s = random_solution(bounds)
+        pop[i,:] = sol_to_vector(s, keys)
+
+    fitness = np.full(N, np.inf)
+    for i in range(N):
+        sol = vector_to_sol(pop[i], keys, bounds)
+        X_tr, X_val, y_tr, y_val = train_test_split(X_train, y_train, test_size=0.2,
+                                                    random_state=RANDOM_STATE+i,
+                                                    stratify=y_train if len(np.unique(y_train))>1 else None)
+        fitness[i], _ = evaluate_solution(sol, X_tr, y_tr, X_val, y_val)
+
+    best_idx = int(np.argmin(fitness))
+    best_vec = pop[best_idx].copy()
+    best_fit = float(fitness[best_idx])
+
+    for t in range(1, T+1):
+        cf = 1.0 - (t / float(T))
+        leader = pop[best_idx].copy()
+        for i in range(N):
+            if i == best_idx:
+                continue
+            r1 = np.random.rand(D)
+            pop[i] = pop[i] + cf * r1 * (leader - pop[i])
+           
+            for d,k in enumerate(keys):
+                lo,hi = bounds[k]
+                pop[i,d] = np.clip(pop[i,d], lo, hi)
+         
+            if np.random.rand() < 0.3:
+                for d,k in enumerate(keys):
+                    lo,hi = bounds[k]
+                    pop[i,d] += np.random.normal(0, 0.05*(hi-lo))
+           
+            if np.random.rand() < 0.35:
+                pop[i] = pop[i] - 0.1 * cf * np.random.randn(D)
+           
+            for d,k in enumerate(keys):
+                lo,hi = bounds[k]
+                pop[i,d] = np.clip(pop[i,d], lo, hi)
+
+        for i in range(N):
+            sol = vector_to_sol(pop[i], keys, bounds)
+            X_tr, X_val, y_tr, y_val = train_test_split(X_train, y_train, test_size=0.2,
+                                                        random_state=RANDOM_STATE+t+i,
+                                                        stratify=y_train if len(np.unique(y_train))>1 else None)
+            fitness[i], _ = evaluate_solution(sol, X_tr, y_tr, X_val, y_val)
+
+        cur_best_idx = int(np.argmin(fitness))
+        cur_best_fit = float(fitness[cur_best_idx])
+        if cur_best_fit < best_fit:
+            best_fit = cur_best_fit
+            best_vec = pop[cur_best_idx].copy()
+            best_idx = cur_best_idx
+        if (t % max(1, T//5)) == 0 or t == 1:
+            print(f"[MB2SSO] Iteration {t}/{T} - best fitness: {best_fit:.4f}")
+
+    best_solution = vector_to_sol(best_vec, keys, bounds)
+    return best_solution, best_fit
+
+
+def train_and_evaluate(best_params, X_train, y_train, X_test, y_test):
+    if USE_SMOTE and HAS_SMOTE:
+        try:
+            sm = SMOTE(random_state=RANDOM_STATE)
+            X_train, y_train = sm.fit_resample(X_train, y_train)
+            print("Applied SMOTE to balance classes. New train shape:", X_train.shape)
+        except Exception as e:
+            print("SMOTE failed:", e)
+
+    scaler = StandardScaler()
+    X_trs = scaler.fit_transform(X_train)
+    X_tests = scaler.transform(X_test)
+
+    rf = RandomForestClassifier(n_estimators=int(round(best_params['rf_n_estimators'])),
+                                max_depth=int(round(best_params['rf_max_depth'])) if best_params['rf_max_depth']>0 else None,
+                                random_state=RANDOM_STATE)
+    svm = SVC(C=float(best_params['svm_C']), gamma=float(best_params['svm_gamma']),
+              probability=True, random_state=RANDOM_STATE)
+    nb = GaussianNB(var_smoothing=float(best_params['nb_var_smoothing']))
+
+    rf.fit(X_trs, y_train)
+    svm.fit(X_trs, y_train)
+    nb.fit(X_trs, y_train)
+
+    prob_rf = rf.predict_proba(X_tests)
+    prob_svm = svm.predict_proba(X_tests)
+    prob_nb = nb.predict_proba(X_tests)
+    avg_prob = (prob_rf + prob_svm + prob_nb) / 3.0
+    y_pred = np.argmax(avg_prob, axis=1)
+
+    acc = accuracy_score(y_test, y_pred)
+    prec = precision_score(y_test, y_pred, average='macro', zero_division=0)
+    rec = recall_score(y_test, y_pred, average='macro', zero_division=0)
+    f1 = f1_score(y_test, y_pred, average='macro', zero_division=0)
+    from sklearn.metrics import confusion_matrix
+    cm = confusion_matrix(y_test, y_pred)
+    num_classes = cm.shape[0]
+    spec_list, fpr_list, fnr_list = [], [], []
+    for i in range(num_classes):
+        TP = cm[i,i]
+        FP = cm[:,i].sum() - TP
+        FN = cm[i,:].sum() - TP
+        TN = cm.sum() - (TP + FP + FN)
+        spec = TN / (TN + FP) if (TN + FP) > 0 else 0.0
+        fpr = FP / (FP + TN) if (FP + TN) > 0 else 0.0
+        fnr = FN / (FN + TP) if (FN + TP) > 0 else 0.0
+        spec_list.append(spec); fpr_list.append(fpr); fnr_list.append(fnr)
+    specificity = float(np.mean(spec_list)) if spec_list else 0.0
+    fpr = float(np.mean(fpr_list)) if fpr_list else 0.0
+    fnr = float(np.mean(fnr_list)) if fnr_list else 0.0
+    healthiness = float(np.mean([prec, rec, specificity]))
+
+    metrics = {
+        "accuracy": float(acc),
+        "precision": float(prec),
+        "recall": float(rec),
+        "f1_score": float(f1),
+        "specificity": specificity,
+        "fpr": fpr,
+        "fnr": fnr,
+        "healthiness_score": healthiness
+    }
+    models = {"rf": rf, "svm": svm, "nb": nb, "scaler": scaler}
+    return models, metrics
+
+def run_pipeline():
+    start_time = time.time()
+    Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
+
+    print("Loading Dataset-A...")
+    XA, yA, mapA = load_dataset_with_subfolders(DATASET_A_PATH)
+    print(f"Dataset-A classes: {len(mapA)}")
+
+    print("Loading Dataset-B...")
+    XB, yB, mapB = load_dataset_with_subfolders(DATASET_B_PATH)
+    print(f"Dataset-B classes: {len(mapB)}")
+
+    XA_tr, XA_te, yA_tr, yA_te = train_test_split(XA, yA, train_size=TRAIN_SPLIT,
+                                                  random_state=RANDOM_STATE,
+                                                  stratify=yA if len(np.unique(yA))>1 else None)
+    XB_tr, XB_te, yB_tr, yB_te = train_test_split(XB, yB, train_size=TRAIN_SPLIT,
+                                                  random_state=RANDOM_STATE,
+                                                  stratify=yB if len(np.unique(yB))>1 else None)
+
+    print("Extracting features (GLCM + stats)...")
+    feats_A_tr = extract_features(XA_tr)
+    feats_A_te = extract_features(XA_te)
+    feats_B_tr = extract_features(XB_tr)
+    feats_B_te = extract_features(XB_te)
+
+    X_train = np.vstack([feats_A_tr, feats_B_tr])
+    y_train = np.concatenate([yA_tr, yB_tr])
+    X_test = np.vstack([feats_A_te, feats_B_te])
+    y_test = np.concatenate([yA_te, yB_te])
+    print(f"Combined train samples: {len(X_train)}, test samples: {len(X_test)}")
+
+    if USE_SMOTE and HAS_SMOTE:
+        try:
+            sm = SMOTE(random_state=RANDOM_STATE)
+            X_train, y_train = sm.fit_resample(X_train, y_train)
+            print("SMOTE applied. New training shape:", X_train.shape)
+        except Exception as e:
+            print("SMOTE failed:", e)
+
+    config = {"bounds": PARAM_BOUNDS, "population": POPULATION, "iterations": ITERATIONS}
+    print("Starting MB²SSO optimization... (this may take time)")
+    best_params, best_fit = mb2sso_optimize(X_train, y_train, config)
+    print("Best parameters found:", best_params)
+
+    models, metrics = train_and_evaluate(best_params, X_train, y_train, X_test, y_test)
+    metrics['execution_time_sec'] = time.time() - start_time
+
+    with open(os.path.join(OUTPUT_DIR, "best_params.json"), "w") as f:
+        json.dump(best_params, f, indent=2)
+    with open(os.path.join(OUTPUT_DIR, "metrics.json"), "w") as f:
+        json.dump(metrics, f, indent=2)
+
+    joblib.dump(models['rf'], os.path.join(OUTPUT_DIR, "rf_model.joblib"))
+    joblib.dump(models['svm'], os.path.join(OUTPUT_DIR, "svm_model.joblib"))
+    joblib.dump(models['nb'], os.path.join(OUTPUT_DIR, "nb_model.joblib"))
+    joblib.dump(models['scaler'], os.path.join(OUTPUT_DIR, "scaler.joblib"))
+
+    print(" Saved outputs to:", OUTPUT_DIR)
+    print(json.dumps(metrics, indent=2))
+    return best_params, models, metrics
+
+if __name__ == "__main__":
+    run_pipeline()
