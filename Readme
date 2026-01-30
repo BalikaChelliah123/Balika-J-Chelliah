@@ -1,0 +1,21 @@
+Step 1: Open the Python application and enter the code.
+
+Step 2: Download the datasets from the following links:
+
+        Dataset 1: https://www.kaggle.com/datasets/manjotkaurhpk/tulsi-leaf-train-and-test-dataset
+
+        Dataset 2: https://data.mendeley.com/datasets/gwf2rtc9z2/1
+
+Step 3: Extract the downloaded dataset folders and place their folder paths in the code.
+
+Step 4: Run the Python program after updating the dataset paths.
+
+Step 5: The code will automatically load and preprocess the data, split it into training and testing sets, train models 
+        (Naïve Bayes, SVM, Random Forest), and save the  best model.
+
+Step 6: After training, the following files will be saved in the output folder:
+        best_params.json, metrics.json, nb_model.joblib, scaler.joblib, svm_model.joblib, rf_model.joblib.
+
+Step 7: The terminal will display performance metrics such as accuracy, precision, recall, F1-score, FNR, FPR and Execution Time
+
+Step 8: Use the saved model files for predictions or deployment.
